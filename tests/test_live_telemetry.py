@@ -1022,3 +1022,116 @@ def test_an_open_course_never_jumps_from_its_start_to_its_finish():
         f'final fix projected to idx {last_idx} of {len(track) - 1} — wrapped to the finish')
     assert last_dist is None or last_dist < total * 0.5, (
         f'final fix projected to {last_dist:.0f} m of {total:.0f}')
+
+
+# ── Loop whose first and last miles share a road ─────────────────────────────
+# Estero Americano 200k, 2026-12-05: the route leaves and returns along the same
+# road. A fix just after the start sat nearer a RETURN-leg vertex a few metres
+# behind the start vertex than any outbound vertex. Stepping back across the seam
+# read as "route total minus a few metres" of progress, and since progress never
+# goes down every rider showed 124.8 mi one minute after the start.
+
+def _lollipop_loop(stem=1000):
+    """A stem ridden out and back (same road) with a square loop on the end.
+
+    Outbound stem vertices sit at 0, 200, ... `stem` m; the returning ones at
+    stem-100, stem-300, ... 100, 0 m — the same road, different vertices, as on a
+    real route drawn in both directions.
+    """
+    lat0, lng0 = 37.0, -122.0
+    dlat = 1.0 / 111320.0
+    dlng = 1.0 / (111320.0 * 0.7986355)      # cos(37°)
+    xy = [(x, 0) for x in range(0, stem + 1, 200)]                   # out along the stem
+    xy += [(stem, y) for y in range(200, 2001, 200)]                 # north
+    xy += [(x, 2000) for x in range(stem + 200, stem + 2001, 200)]   # east
+    xy += [(stem + 2000, y) for y in range(1800, -1, -200)]          # south
+    xy += [(x, 0) for x in range(stem + 1800, stem - 1, -200)]       # west, back to the stem
+    xy += [(x, 0) for x in range(stem - 100, 0, -200)] + [(0, 0)]    # back along the stem
+    track, run, prev = [], 0.0, None
+    for x, y in xy:
+        lat, lng = lat0 + y * dlat, lng0 + x * dlng
+        if prev is not None:
+            run += tlm.haversine_m(prev[0], prev[1], lat, lng)
+        track.append({'lat': lat, 'lng': lng, 'dist_m': run})
+        prev = (lat, lng)
+    return track, dlat, dlng
+
+
+def _lollipop_history(dlat, dlng, xy):
+    return [{'lat': 37.0 + y * dlat, 'lng': -122.0 + x * dlng, 'recorded_at': _t(k * 30)}
+            for k, (x, y) in enumerate(xy)]
+
+
+def test_a_fix_matching_the_return_leg_at_the_start_is_not_a_finished_ride():
+    track, dlat, dlng = _lollipop_loop()
+    total = track[-1]['dist_m']
+    assert tlm.route_is_loop(track)
+    # 110 m out the rider is 10 m from the return-leg vertex at 100 m and 90 m from
+    # the nearest outbound vertex.
+    ridden = [(0, 0), (110, 0), (320, 0), (500, 0), (700, 0), (900, 0), (1000, 0),
+              (1000, 200), (1000, 400), (1000, 600)]
+    history = _lollipop_history(dlat, dlng, ridden)
+    for n in range(1, len(history) + 1):
+        dist_m, _idx, off_by, start_m, _si = tlm.project_history_to_route(
+            history[:n], track, with_start=True)
+        progressed = tlm.distance_progressed_m(dist_m, start_m, total)
+        x, y = ridden[n - 1]
+        assert progressed <= x + y + 150, (
+            f'fix {n}: {progressed:.0f} m reported after riding {x + y} m '
+            f'of a {total:.0f} m loop')
+    assert off_by is not None and off_by < 50
+    assert 1400 <= progressed <= 1650, f'expected ~1600 m, got {progressed:.0f} m'
+
+
+def test_riding_the_return_leg_home_still_finishes_the_loop():
+    """The same stem at the END of the ride must still count up to the full loop."""
+    track, dlat, dlng = _lollipop_loop()
+    total = track[-1]['dist_m']
+    history = [{'lat': p['lat'], 'lng': p['lng'], 'recorded_at': _t(k * 30)}
+               for k, p in enumerate(track)]
+    dist_m, _idx, _off, start_m, _si = tlm.project_history_to_route(
+        history, track, with_start=True)
+    assert dist_m - start_m >= total - 1.0, f'finished ride reads {dist_m - start_m:.0f} of {total:.0f} m'
+
+
+def test_a_long_shared_road_is_followed_outbound_the_whole_way():
+    """Every fix on a 6 km shared road sits nearer a return-leg vertex. The walk
+    must not back down the return leg until the outbound leg is out of reach."""
+    track, dlat, dlng = _lollipop_loop(stem=6000)
+    total = track[-1]['dist_m']
+    ridden = [(0, 0)] + [(x, 0) for x in range(110, 6000, 200)] + [(6000, 0), (6000, 200)]
+    history = _lollipop_history(dlat, dlng, ridden)
+    for n in range(2, len(history) + 1):
+        dist_m, _idx, off_by, start_m, _si = tlm.project_history_to_route(
+            history[:n], track, with_start=True)
+        progressed = tlm.distance_progressed_m(dist_m, start_m, total)
+        x, y = ridden[n - 1]
+        assert off_by < 150, f'fix {n}: reads {off_by:.0f} m off route'
+        assert abs(progressed - (x + y)) <= 250, (
+            f'fix {n}: {progressed:.0f} m reported after riding {x + y} m')
+
+
+def test_a_finished_rider_moving_past_the_finish_stays_finished():
+    track = _square_loop()
+    total = track[-1]['dist_m']
+    lap = [{'lat': p['lat'], 'lng': p['lng'], 'recorded_at': _t(k * 30)}
+           for k, p in enumerate(track)]
+    done = tlm.project_history_to_route(lap, track, with_start=True)
+    assert done[0] - done[3] >= total - 1.0
+    # Rolls on 200 m along the outbound road after finishing.
+    beyond = lap + [{'lat': track[2]['lat'], 'lng': track[2]['lng'],
+                     'recorded_at': _t(len(track) * 30)}]
+    dist_m, _idx, _off, start_m, _si = tlm.project_history_to_route(
+        beyond, track, with_start=True)
+    assert dist_m - start_m >= total - 1.0, f'dropped to {dist_m:.0f} m after finishing'
+
+
+def test_a_full_lap_from_a_mid_loop_start_does_not_read_as_zero():
+    track = _square_loop()
+    total = track[-1]['dist_m']
+    start_i = 40
+    history = _ride_from(track, start_i, len(track))     # one lap, back to start_i
+    dist_m, _idx, _off, start_m, _si = tlm.project_history_to_route(
+        history, track, with_start=True)
+    progressed = tlm.distance_progressed_m(dist_m, start_m, total)
+    assert progressed >= total - 250, f'full lap reads {progressed:.0f} of {total:.0f} m'
