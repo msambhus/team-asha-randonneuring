@@ -280,19 +280,31 @@ def project_history_to_route(history, track, with_start=False,
     # progress there forever. Measuring from the rider's own start makes it
     # monotonic again. For a mile-0 start this is the identity, so ordinary rides
     # are unaffected.
-    def _prog(dist_m):
-        if not is_loop or not total:
-            return dist_m
-        return (dist_m - start_dist) % total
+    #
+    # On a loop that progress is ACCUMULATED from signed steps, not read off the
+    # absolute position modulo the route total. The modulo form cannot tell a step
+    # backwards across the seam from a full lap: where the first and last miles
+    # share a road, a fix just after the start can match the return leg a few metres
+    # behind the start vertex, which read as "total minus a few metres" and, being
+    # the maximum, pinned the ride at the finish for good (Estero Americano 200k,
+    # 2026-12-05: every rider showed 124.8 mi one minute after the start).
+    run_prog = 0.0
 
     # NOTE: no special handling is needed for a seed that lands on the loop's FINISH
     # vertex instead of its start vertex (the same physical place). Because progress
-    # below is measured modulo the route total from the seed, an offset of `total` is
-    # arithmetically identical to an offset of 0. An earlier version of this fix
+    # below is accumulated from steps taken round the loop from the seed, a seed at
+    # `total` behaves exactly like a seed at 0. An earlier version of this fix
     # remapped such a seed explicitly; reverting that remap broke no test, so it was
     # removed rather than kept on faith.
     best_prog, best_idx = 0.0, cur
     last_valid_t = history[seed_pos]['recorded_at']
+
+    def _opposes(i, heading_deg):
+        """True when the route at point `i` runs against `heading_deg`."""
+        a, b = (i, i + 1) if i + 1 < n else (i - 1, i)
+        tangent = bearing_deg(track[a]['lat'], track[a]['lng'],
+                              track[b]['lat'], track[b]['lng'])
+        return math.cos(math.radians(angle_diff_deg(heading_deg, tangent))) < 0
     point_projections = [(None, None, None) for _ in history]
     point_projections[seed_pos] = (start_dist, start_idx, off_by)
     for history_i, p in enumerate(history[seed_pos + 1:], start=seed_pos + 1):
@@ -343,9 +355,19 @@ def project_history_to_route(history, track, with_start=False,
                 best_d, best_i = d, i
         # Limited backward within the window (GPS noise / brief reversal), wrapping
         # the same way so a fix just before the seam is still reachable.
+        # A step back is only for a rider still travelling WITH the route there.
+        # Where the route returns along the road it went out on, the vertices just
+        # behind the cursor belong to the leg running the other way; matching them
+        # walks the cursor backwards down the return leg until the outbound leg is
+        # out of reach. Skip any whose direction opposes the rider's. Loops only:
+        # the back window cannot reach another leg on a point-to-point course.
+        cog = (course_over_ground(history[max(seed_pos, history_i - 5):history_i + 1])
+               if is_loop else None)
         for step, i in _walk(1, n, False):
             if _behind(track[i]['dist_m']) > _PROJ_BACK_WINDOW_M:
                 break
+            if cog is not None and _opposes(i, cog):
+                continue
             d = haversine_m(lat, lng, track[i]['lat'], track[i]['lng'])
             if d < best_d:
                 best_d, best_i = d, i
@@ -365,11 +387,32 @@ def project_history_to_route(history, track, with_start=False,
         # Never advance the trajectory cursor for an off-course GPS fix. Keep
         # the last valid progress frozen until the rider rejoins the route.
         if best_d <= ON_ROUTE_MAX_M:
+            new_dist = track[best_i]['dist_m']
+            if is_loop and total:
+                # Signed step from the previous match: forward round the loop, or
+                # back, whichever is the shorter way to the new match.
+                # A match is only ever accepted behind the cursor inside the small
+                # back window; anything else was reached going forward, however far
+                # (a long gap in the feed can cover more than half the loop).
+                fwd, back = _ahead(new_dist), _behind(new_dist)
+                run_prog += -back if (back <= _PROJ_BACK_WINDOW_M and back < fwd) else fwd
+                cur_prog = run_prog
+                # One lap is the whole ride. Past it the position would wrap round
+                # to the start and read as no progress, so the furthest point stays
+                # where the lap was completed.
+                if cur_prog > total + 1.0:
+                    counts = False
+                elif cur_prog >= total - 1.0:
+                    counts = new_dist - start_dist >= total - 1.0
+                else:
+                    counts = True
+            else:
+                cur_prog = new_dist
+                counts = True
             cur = best_i
             last_valid_t = p['recorded_at']
-            point_projections[history_i] = (track[cur]['dist_m'], cur, best_d)
-            cur_prog = _prog(track[cur]['dist_m'])
-            if cur_prog > best_prog:
+            point_projections[history_i] = (new_dist, cur, best_d)
+            if counts and cur_prog > best_prog:
                 best_prog, best_idx = cur_prog, cur
         else:
             point_projections[history_i] = (None, None, best_d)
